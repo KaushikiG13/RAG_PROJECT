@@ -151,7 +151,7 @@ Implement a more end-to-end multimodal RAG system using a **Vision-Language Mode
 
 ## How to submit
 
-1. Branch off `rag`: `git checkout rag && git checkout -b <your-name>/rag-submission`.
+1. Branch off `rag`: `git checkout rag && git checkout -b <user-ldap-id>/rag-submission`.
 2. Build your project on that branch.
 3. Open a Pull Request targeting the `rag` branch.
 4. The AI reviewer runs automatically and posts detailed per-phase feedback.
