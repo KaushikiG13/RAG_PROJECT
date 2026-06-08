@@ -1,13 +1,22 @@
 from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(PROJECT_ROOT))
+
 from src.generation.colpali_chain import ColPaliPipeline
+
 import json
 import pandas as pd
 import streamlit as st
+from qdrant_client import QdrantClient
 
+from configs.settings import settings
 from src.parsers.text_parser import run_text_ingestion
 from src.retrieval.faiss_store import load_faiss_index
 from src.generation.rag_chain import RAGPipeline
-
 
 st.set_page_config(
     page_title="IFC Multimodal RAG",
@@ -25,10 +34,49 @@ def load_eval_results():
         return None
 
 
+def check_environment():
+    pdf_path = settings.pdf_path
+    if not pdf_path.exists():
+        st.error(
+            f"IFC report not found. Place the IFC PDF at: {pdf_path}"
+        )
+        st.info(
+            "If you do not have the IFC report, place it at `data/raw/ifc-annual-report-2024-financials.pdf`."
+        )
+        st.stop()
+
+    try:
+        client = QdrantClient(url=settings.qdrant_url)
+        client.get_collections()
+    except Exception as exc:
+        st.error(
+            f"Unable to connect to Qdrant at {settings.qdrant_url}: {exc}"
+        )
+        st.info(
+            "Start Qdrant with: `docker run -d --name qdrant -p 6333:6333 qdrant/qdrant`."
+        )
+        st.stop()
+
+
 @st.cache_resource
 def load_pipeline():
+    check_environment()
     run_text_ingestion()
-    store = load_faiss_index()
+
+    try:
+        store = load_faiss_index()
+    except FileNotFoundError:
+        # Attempt to build indexes automatically if FAISS index is missing
+        try:
+            from src.build_indexes import main as build_main
+
+            st.info("FAISS index not found — running index build. This may take a while.")
+            build_main()
+        except Exception:
+            st.error("Failed to build indexes automatically. Please run: `python -m src.build_indexes`")
+            raise
+
+        store = load_faiss_index()
     return RAGPipeline(text_store=store, mode="auto")
 
 
@@ -117,19 +165,26 @@ if mode == "ColPali Chat":
         # placeholder="e.g. What was IFC Net Income in FY24?",
         key="colpali_query",
     )
+    st.caption("If Vertex multimodal embeddings are unavailable you can enable a text-embedding fallback (less precise).")
+    allow_fallback = st.checkbox("Allow text-embed fallback (not recommended)", value=False)
 
     if query:
         with st.spinner("Searching visual document patches..."):
-            result = colpali_pipe.query(query)
+            result = colpali_pipe.query(query, allow_fallback=allow_fallback)
+        if result.get("fallback_used") and allow_fallback:
+            st.warning("Text-embed fallback was used — results may be less precise. Consider enabling Vertex multimodal model for best results.")
 
-        st.subheader("Answer")
-        st.write(result["answer"])
+        if result.get("sources"):
+            st.subheader("Answer")
+            st.write(result["answer"])
 
-        st.subheader("Visual Sources")
-        for src in result["sources"]:
-            with st.expander(f"Page {src['page']} · score {src['max_score']}"):
-                #st.write(src["top_patch"])
-                st.image(src["top_patch"], caption=f"Top contributing patch · Page {src['page']}")
+            st.subheader("Visual Sources")
+            for src in result["sources"]:
+                with st.expander(f"Page {src['page']} · score {src['max_score']}"):
+                    # display the full-page image saved during indexing
+                    st.image(src.get("page_image"), caption=f"Top page image · Page {src['page']} · score {src['max_score']}")
+        else:
+            st.error(result["answer"]) 
 
     st.stop()
 

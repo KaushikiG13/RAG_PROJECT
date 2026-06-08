@@ -51,34 +51,48 @@ def _img_to_bytes(img: Image.Image) -> bytes:
     img.save(buf, format="PNG")
     return buf.getvalue()
 
-def embed_patch(patch_img: Image.Image, client, embed_model=None) -> List[float]:
-#def embed_patch(patch_img: Image.Image, client) -> List[float]:
+def embed_patch(patch_img: Image.Image, client, embed_model) -> List[float]:
     img_bytes = _img_to_bytes(patch_img)
+
+    if embed_model is None:
+        raise RuntimeError(
+            "Multimodal embedding model required for ColPali indexing. "
+            "Ensure 'multimodalembedding@001' is available and configured."
+        )
 
     try:
         from vertexai.vision_models import Image as VImage
 
         vimage = VImage(image_bytes=img_bytes)
         result = embed_model.get_embeddings(image=vimage)
-        return result.image_embedding
 
-    except Exception:
-        image_part = Part.from_image(VertexImage.from_bytes(img_bytes))
-        desc_response = client.generate_content(
-            [image_part, "Describe this image patch from a financial report in 2 sentences."],
-            generation_config={"temperature": 0, "max_output_tokens": 100},
-        )
-        desc = desc_response.text if desc_response.text else "financial document patch"
+        first = result[0] if isinstance(result, list) and result else result
 
-        from src.embeddings.embedder import get_embedder
-        return get_embedder().embed_query(desc)
+        if hasattr(first, "image_embedding"):
+            return first.image_embedding
+        if hasattr(first, "values"):
+            return first.values
+
+        try:
+            return list(first)
+        except Exception as ex:
+            raise RuntimeError("Unexpected embedding result structure from multimodal model") from ex
+
+    except Exception as exc:
+        raise RuntimeError("Multimodal embedding failed for image patch") from exc
 
 
 def build_colpali_index(pdf_path: Path, out_dir: Path, max_pages: int | None = None) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
     client = get_gemini_client()
     from vertexai.vision_models import MultiModalEmbeddingModel
-    embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
+    try:
+        embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
+    except Exception as e:
+        raise RuntimeError(
+            "Failed to load multimodal embedding model 'multimodalembedding@001'. "
+            "ColPali indexing requires this model; check Vertex credentials and network access."
+        ) from e
     qdrant = QdrantClient(url=settings.qdrant_url)
 
     existing = [c.name for c in qdrant.get_collections().collections]
@@ -96,11 +110,21 @@ def build_colpali_index(pdf_path: Path, out_dir: Path, max_pages: int | None = N
 
     print(f"[colpali] Indexing {len(pages)} pages × {PATCH_GRID**2} patches …")
 
+    # ensure a directory to save full-page renders
+    pages_dir = out_dir.parent / "colpali_pages"
+    pages_dir.mkdir(parents=True, exist_ok=True)
+
     point_id = 0
     points_batch: List[PointStruct] = []
 
     for page_no, page_img in pages:
         print(f"  Page {page_no}/{len(pages)}")
+        # save full page image for later generation
+        page_fname = f"page{page_no:03d}.png"
+        page_path = pages_dir / page_fname
+        if not page_path.exists():
+            page_img.save(page_path)
+
         patches = image_to_patches(page_img, PATCH_GRID)
 
         for row, col, patch_img in patches:
@@ -144,16 +168,66 @@ def build_colpali_index(pdf_path: Path, out_dir: Path, max_pages: int | None = N
     print(f"[colpali] Indexed {point_id} patches total")
 
 
-def maxsim_search(query: str, top_pages: int = 3, patches_per_page: int = PATCH_GRID ** 2) -> List[dict]:
+def ensure_colpali_collection(
+    pdf_path: Path | None = None,
+    out_dir: Path | None = None,
+    max_pages: int | None = None,
+) -> None:
+    pdf_path = pdf_path or settings.pdf_path
+    out_dir = out_dir or settings.processed_dir / "colpali_patches"
+
+    if not pdf_path.exists():
+        raise FileNotFoundError(
+            f"IFC report not found at {pdf_path}. Place the PDF there before building ColPali indexes."
+        )
+
+    qdrant = QdrantClient(url=settings.qdrant_url)
+    existing = [c.name for c in qdrant.get_collections().collections]
+    if COLPALI_COLLECTION in existing:
+        return
+
+    print("[colpali] ColPali collection missing, building now...")
+    build_colpali_index(pdf_path, out_dir, max_pages=max_pages)
+
+
+def maxsim_search(query: str, top_pages: int = 3, patches_per_page: int = PATCH_GRID ** 2, allow_fallback: bool = False) -> List[dict]:
     client = get_gemini_client()
+    ensure_colpali_collection()
 
     query_desc = client.generate_content(
         f"Convert this financial question into a short visual retrieval description for locating the relevant financial report section:\n\n{query}",
         generation_config={"temperature": 0, "max_output_tokens": 60},
     ).text
 
-    from src.embeddings.embedder import get_embedder
-    query_emb = get_embedder().embed_query(query_desc)
+    # Embed the query into the multimodal (image+text) space.
+    try:
+        from vertexai.vision_models import MultiModalEmbeddingModel
+
+        embed_model = MultiModalEmbeddingModel.from_pretrained("multimodalembedding@001")
+        res = embed_model.get_embeddings(text=query_desc)
+
+        first = res[0] if isinstance(res, list) and res else res
+
+        if hasattr(first, "text_embedding"):
+            query_emb = first.text_embedding
+        elif hasattr(first, "values"):
+            query_emb = first.values
+        else:
+            try:
+                query_emb = list(first)
+            except Exception:
+                raise RuntimeError("Unexpected embedding result structure from multimodal model")
+
+    except Exception as e:
+        if allow_fallback:
+            from src.embeddings.embedder import get_embedder
+
+            query_emb = get_embedder().embed_query(query_desc)
+        else:
+            raise RuntimeError(
+                "Multimodal embedding model 'multimodalembedding@001' is required for ColPali retrieval. "
+                "Ensure Vertex multimodal model access and network connectivity, or enable text-embed fallback."
+            ) from e
     qdrant = QdrantClient(url=settings.qdrant_url)
 
     fetch_k = top_pages * patches_per_page * 2
@@ -181,12 +255,17 @@ def maxsim_search(query: str, top_pages: int = 3, patches_per_page: int = PATCH_
     for page, patch_list in page_scores.items():
         max_score = max(p["score"] for p in patch_list)
         top_patch = max(patch_list, key=lambda p: p["score"])
+        # full-page images are saved to: data/processed/colpali_pages/pageNNN.png
+        from configs.settings import settings as _settings
+        pages_dir = _settings.processed_dir / "colpali_pages"
+        page_fname = f"page{page:03d}.png"
 
         ranked_pages.append(
             {
                 "page": page,
                 "max_score": round(max_score, 4),
                 "top_patch_filepath": top_patch["filepath"],
+                "top_page_filepath": str(pages_dir / page_fname),
                 "contributing_patches": sorted(patch_list, key=lambda p: p["score"], reverse=True)[:4],
             }
         )

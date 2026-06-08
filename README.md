@@ -125,6 +125,52 @@ Compare:
 
 ---
 
+## Quickstart (first-time setup)
+
+Follow these steps on a clean checkout to prepare and run the app.
+
+1. Create and activate a Python virtual environment and install dependencies:
+
+```bash
+python -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+2. Start Qdrant (required for table, image and ColPali collections):
+
+```bash
+docker run -d --name qdrant -p 6333:6333 qdrant/qdrant
+```
+
+3. Place the IFC PDF at the expected path:
+
+```
+data/raw/ifc-annual-report-2024-financials.pdf
+```
+
+4. Build all indexes (FAISS + Qdrant collections + ColPali patches/pages):
+
+```bash
+.venv/bin/python -m src.build_indexes
+```
+
+5. (Optional) Run the evaluation to populate results used by the dashboard:
+
+```bash
+.venv/bin/python -m src.evaluation.run_evaluation
+```
+
+6. Start the Streamlit app:
+
+```bash
+.venv/bin/streamlit run app/streamlit_app.py
+```
+
+Notes:
+- If the FAISS index is missing, the Streamlit app will attempt to run the build step automatically (this can take several minutes).
+- If ColPali requires multimodal embeddings, ensure `multimodalembedding@001` is available; otherwise ColPali will fail unless the collection is pre-built.
+
 ## Phase 5 — Evaluation Dashboard
 
 Interactive Streamlit dashboard for inspecting evaluation performance.
@@ -278,7 +324,49 @@ Together, they form a practical hybrid multimodal RAG architecture for financial
 
 ---
 
+# Start Qdrant
+
+The project uses Qdrant for table, image, and multimodal retrieval.
+
+Start Qdrant using Docker:
+
+```bash
+docker run -d \
+  --name qdrant \
+  -p 6333:6333 \
+  qdrant/qdrant  
+  ```
+
+
+
+# Dataset Setup
+
+Place the IFC Annual Report PDF in:
+
+data/raw/
+
+Expected filename:
+
+data/raw/ifc-annual-report-2024-financials.pdf
+
+The ingestion pipeline assumes this exact path.
+
+# Build Indexes
+
+After placing the PDF and starting Qdrant:
+
+```bash
+python -m src.build_indexes
+```
+
 # Run the App
 
 ```bash
 PYTHONPATH=. streamlit run app/streamlit_app.py
+```
+
+# Run Evaluation
+
+```bash
+python -m src.evaluation.run_evaluation
+```

@@ -13,10 +13,9 @@ def colpali_generate(query: str, top_page_results: list[dict]) -> str:
     content_parts = []
 
     for result in top_page_results:
-        patch_path = Path(result["top_patch_filepath"])
         page_no = result["page"]
-
-        page_img_path = patch_path
+        # prefer full-page image if available
+        page_img_path = Path(result.get("top_page_filepath") or result.get("top_patch_filepath"))
         img_bytes = page_img_path.read_bytes()
 
         content_parts.append(Part.from_image(VertexImage.from_bytes(img_bytes)))
@@ -42,8 +41,19 @@ Be specific and cite page numbers in your answer."""
 
 
 class ColPaliPipeline:
-    def query(self, question: str, top_pages: int = 3) -> dict:
-        pages = maxsim_search(question, top_pages=top_pages)
+    def query(self, question: str, top_pages: int = 3, allow_fallback: bool = False) -> dict:
+        try:
+            pages = maxsim_search(question, top_pages=top_pages, allow_fallback=allow_fallback)
+        except Exception as exc:
+            return {
+                "answer": (
+                    "ColPali retrieval is unavailable: "
+                    f"{exc}"
+                ),
+                "mode": "colpali",
+                "sources": [],
+                "fallback_used": allow_fallback,
+            }
         answer = colpali_generate(question, pages)
 
         return {
@@ -53,8 +63,9 @@ class ColPaliPipeline:
                 {
                     "page": p["page"],
                     "max_score": p["max_score"],
-                    "top_patch": p["top_patch_filepath"],
+                    "page_image": p.get("top_page_filepath") or p.get("top_patch_filepath"),
                 }
                 for p in pages
             ],
+            "fallback_used": allow_fallback,
         }
